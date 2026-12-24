@@ -1,4 +1,5 @@
 
+
 import os
 from dotenv import load_dotenv
 
@@ -59,3 +60,7 @@ IGNORED_DIRECTORIES = {
 }
 
 MAX_FILE_SIZE = 500_000
+
+MAX_ARCHIVE_SIZE = 50 * 1024 * 1024  # 50 MB
+
+MAX_TOTAL_EXTRACTED_SIZE = 100 * 1024 * 1024  # 100 MB

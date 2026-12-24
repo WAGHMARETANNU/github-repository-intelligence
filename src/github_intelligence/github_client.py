@@ -1,3 +1,5 @@
+import io
+import zipfile
 
 from pathlib import PurePosixPath
 from urllib.parse import urlparse, quote
@@ -10,6 +12,8 @@ from .config import (
     SUPPORTED_EXTENSIONS,
     IGNORED_DIRECTORIES,
     MAX_FILE_SIZE,
+    MAX_ARCHIVE_SIZE,
+    MAX_TOTAL_EXTRACTED_SIZE,
     get_github_headers
 )
 
@@ -123,96 +127,151 @@ class GitHubClient:
             "truncated": data.get("truncated", False)
         }
 
-    def get_file_content(self, owner, repository, file_path):
-        """Retrieve the content of an individual repository file."""
+    def download_repository_archive(self, owner, repository, branch):
+        """Download the repository as a ZIP archive."""
 
         endpoint = (
             f"/repos/{quote(owner, safe='')}/"
-            f"{quote(repository, safe='')}/contents/"
-            f"{quote(file_path, safe='/')}"
+            f"{quote(repository, safe='')}/zipball/"
+            f"{quote(branch, safe='')}"
         )
 
-        data = self._get(endpoint)
+        url = f"{GITHUB_API_BASE_URL}{endpoint}"
 
-        if data.get("type") != "file":
+        try:
+            with self.session.get(
+                url,
+                timeout=REQUEST_TIMEOUT,
+                stream=True
+            ) as response:
+
+                if response.status_code == 404:
+                    raise GitHubClientError(
+                        "Repository or branch not found."
+                    )
+
+                if response.status_code == 403:
+                    raise GitHubClientError(
+                        "GitHub API rate limit reached or access denied."
+                    )
+
+                response.raise_for_status()
+
+                archive = io.BytesIO()
+                downloaded_size = 0
+
+                for chunk in response.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+
+                    downloaded_size += len(chunk)
+
+                    if downloaded_size > MAX_ARCHIVE_SIZE:
+                        raise GitHubClientError(
+                            "Repository archive exceeds the 50 MB limit."
+                        )
+
+                    archive.write(chunk)
+
+                archive.seek(0)
+                return archive
+
+        except requests.RequestException as error:
             raise GitHubClientError(
-                "The requested path is not a file."
-            )
+                f"Unable to download repository archive: {error}"
+            ) from error
 
-        if data.get("encoding") != "base64":
-            raise GitHubClientError(
-                "Unsupported file content encoding."
-            )
-
-        import base64
-
-        content = base64.b64decode(data["content"])
-
-        return content.decode("utf-8")
-
-    def get_repository_files(self, owner, repository, tree):
-        """Retrieve supported source files from a repository."""
+    
+    def extract_repository_files(self, archive):
+        """Extract supported source files from a ZIP archive."""
 
         repository_files = []
+        total_extracted_size = 0
 
-        for item in tree:
 
-            # Only process actual files, not directories.
-            if item["type"] != "blob":
-                continue
+        try:
+            with zipfile.ZipFile(archive) as zip_file:
 
-            file_path = item["path"]
-            path = PurePosixPath(file_path)
 
-            # Skip files inside ignored directories.
-            if any(
-                part in IGNORED_DIRECTORIES
-                for part in path.parts
-            ):
-                continue
+                for item in zip_file.infolist():
 
-            # Skip unsupported file extensions.
-            if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                continue
+                    # Skip directories.
+                    if item.is_dir():
+                        continue
 
-            # Skip files that exceed the size limit.
-            file_size = item.get("size") or 0
+                    # Parse the file path.
+                    path = PurePosixPath(item.filename)
 
-            if file_size > MAX_FILE_SIZE:
-                continue
+                    # Skip unsafe archive paths.
+                    if path.is_absolute() or ".." in path.parts:
+                        continue
 
-            try:
-                content = self.get_file_content(
-                    owner,
-                    repository,
-                    file_path
-                )
+                    # Skip files inside ignored directories.
+                    if any(
+                        part in IGNORED_DIRECTORIES
+                        for part in path.parts
+                    ):
+                        continue
 
-                repository_files.append({
-                    "path": file_path,
-                    "content": content
-                })
+                    # Skip unsupported file extensions.
+                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                        continue
 
-            except (GitHubClientError, UnicodeDecodeError) as error:
-                print(f"Skipping {file_path}: {error}")
+                    # Skip files larger than the size limit.
+                    if item.file_size > MAX_FILE_SIZE:
+                        continue
+
+                    # Skip files that exceed the total extraction limit.
+                    if (
+                        total_extracted_size + item.file_size
+                        > MAX_TOTAL_EXTRACTED_SIZE
+                    ):
+                        continue
+                    
+
+                    try:
+                        content = zip_file.read(item).decode("utf-8")
+
+                        # Remove the automatically generated root folder.
+                        relative_path = str(
+                            PurePosixPath(*path.parts[1:])
+                        )
+
+                        repository_files.append({
+                            "path": relative_path,
+                            "content": content
+                        })
+                        total_extracted_size += item.file_size
+
+                    except (UnicodeDecodeError, OSError) as error:
+                        print(
+                            f"Skipping {item.filename}: {error}"
+                        )
+
+        except zipfile.BadZipFile as error:
+            raise GitHubClientError(
+                "Downloaded repository archive is invalid."
+            ) from error
 
         return repository_files
 
+
     def analyze_repository(self, repository_url):
-        """Fetch repository metadata and its file structure."""
+        """Fetch repository metadata and download supported files."""
 
         owner, repository = parse_repository_url(repository_url)
 
         info = self.get_repository_info(owner, repository)
 
-        tree_data = self.get_repository_tree(
+        archive = self.download_repository_archive(
             owner,
             repository,
             info["default_branch"]
         )
 
+        repository_files = self.extract_repository_files(archive)
+
         return {
             "repository": info,
-            "files": tree_data["files"],
-            "truncated": tree_data["truncated"]
+            "files": repository_files
         }
